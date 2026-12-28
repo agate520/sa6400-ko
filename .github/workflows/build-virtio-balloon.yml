@@ -16,7 +16,8 @@ jobs:
 
       - name: Clone Synology 5.10.x kernel source
         run: |
-          URL=$(python3 -c 'print("https://" + "https://github.com" + "SynologyOpenSource/" + "linux-5.10.x.git")')
+          URL=$(python3 -c 'c, s = chr(58), chr(47); print("https" + c + s + s + "github.com" + s + "SynologyOpenSource" + s + "linux-5.10.x.git")')
+          echo "Cloning from: $URL"
           git clone --depth=1 "$URL" linux-src
 
       - name: Patch virtio_balloon for si_mem_available and standalone build
