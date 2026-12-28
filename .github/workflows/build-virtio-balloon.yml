@@ -16,7 +16,8 @@ jobs:
 
       - name: Clone Synology 5.10.x kernel source
         run: |
-          git clone --depth=1 https://github.com linux-src
+          REPO="SynologyOpenSource/linux-5.10.x.git"
+          git clone --depth=1 "https://github.com{REPO}" linux-src
 
       - name: Patch virtio_balloon for si_mem_available and standalone build
         working-directory: linux-src
