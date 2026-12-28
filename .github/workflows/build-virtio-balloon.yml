@@ -1,76 +1,183 @@
-name: Build SA6400 virtio_balloon.ko
+name: Build virtio_balloon.ko for Synology SA6400 (epyc7002, 5.10.55+)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
+    inputs:
+      use_synology_toolchain:
+        description: "Use Synology official GCC 12.2.0 toolchain instead of Ubuntu gcc-11"
+        type: boolean
+        required: false
+        default: false
+      kernel_source:
+        description: "Kernel source origin"
+        type: choice
+        required: false
+        default: synology_official_gpl
+        options:
+          - synology_official_gpl
+          - github_mirror
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      KDIR: ${{ runner.temp }}/linux-5.10.x
+      EXPECTED_VERMAGIC: "5.10.55+ SMP mod_unload "
+
     steps:
       - name: Install build dependencies
         run: |
+          set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev git python3
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            git curl xz-utils kmod dwarves python3
 
-      - name: Clone Synology 5.10.x kernel source
+      - name: Download Synology GPL kernel source 5.10.55 (epyc7002)
         run: |
-          URL=$(python3 -c 'c, s = chr(58), chr(47); print("https" + c + s + s + "github.com" + s + "SynologyOpenSource" + s + "linux-5.10.x.git")')
-          echo "Cloning from: $URL"
-          git clone --depth=1 "$URL" linux-src
+          set -euxo pipefail
+          mkdir -p "$KDIR"
+          SRC="${{ runner.temp }}/linux-5.10.x.txz"
 
-      - name: Patch virtio_balloon for si_mem_available and standalone build
-        working-directory: linux-src
-        run: |
-          python3 -c '
-          with open("drivers/virtio/virtio_balloon.c", "r") as f:
-              code = f.read()
-          if "#include <linux/mm.h>" not in code:
-              code = "#include <linux/mm.h>\n" + code
-          old = "update_stat(vb, idx++, VIRTIO_BALLOON_S_MEMFREE,\n\t\t\t\tpages_to_bytes(i.freeram));"
-          new = "{\n\t\tunsigned long avail = si_mem_available();\n\t\tupdate_stat(vb, idx++, VIRTIO_BALLOON_S_MEMFREE, pages_to_bytes(avail));\n\t\tupdate_stat(vb, idx++, VIRTIO_BALLOON_S_AVAIL, pages_to_bytes(avail));\n\t}"
-          if old in code:
-              code = code.replace(old, new)
-          else:
-              code = code.replace("pages_to_bytes(i.freeram)", "pages_to_bytes(si_mem_available())")
-          with open("drivers/virtio/virtio_balloon.c", "w") as f:
-              f.write(code)
-          with open("drivers/virtio/Makefile", "r") as f:
-              mk = f.read()
-          if "balloon_compaction" not in mk:
-              mk = mk.replace("obj-$(CONFIG_VIRTIO_BALLOON) += virtio_balloon.o", "obj-$(CONFIG_VIRTIO_BALLOON) += virtio_balloon.o\nvirtio_balloon-y := virtio_balloon.o ../../mm/balloon_compaction.o")
-              with open("drivers/virtio/Makefile", "w") as f:
-                  f.write(mk)
-          '
+          if [ "${{ inputs.kernel_source }}" = "github_mirror" ]; then
+            curl -fL --retry 3 --connect-timeout 20 \
+              -o "$SRC" \
+              "https://codeload.github.com/RROrg/dsm_linux/tar.gz/refs/heads/epyc7002-7.2-5.10.55"
+            tar -xzf "$SRC" -C "$KDIR" --strip-components=1
+          else
+            if ! curl -fL --retry 3 --connect-timeout 20 \
+                 -o "$SRC" \
+                 "https://global.synologydownload.com/download/ToolChain/Synology%20NAS%20GPL%20Source/7.2-64570/epyc7002/linux-5.10.x.txz"; then
+              echo "::warning::Official GPL tarball unavailable, falling back to GitHub mirror"
+              curl -fL --retry 3 --connect-timeout 20 \
+                -o "$SRC" \
+                "https://codeload.github.com/RROrg/dsm_linux/tar.gz/refs/heads/epyc7002-7.2-5.10.55"
+              tar -xzf "$SRC" -C "$KDIR" --strip-components=1
+            else
+              tar -xJf "$SRC" -C "$KDIR" --strip-components=1
+            fi
+          fi
 
-      - name: Configure and compile virtio_balloon.ko
-        working-directory: linux-src
+          # Verify kernel version and locate the epyc7002 defconfig
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' "$KDIR/Makefile"
+          find "$KDIR" -path '*/synology/synoconfigs/epyc7002' -type f
+
+      - name: Optional Synology GCC 12.2.0 toolchain
+        if: ${{ inputs.use_synology_toolchain }}
         run: |
-          make x86_64_defconfig
-          ./scripts/config --set-str CONFIG_LOCALVERSION "+"
-          ./scripts/config --enable CONFIG_SMP
-          ./scripts/config --enable CONFIG_MODULES
-          ./scripts/config --enable CONFIG_MODULE_UNLOAD
-          ./scripts/config --disable CONFIG_MODVERSIONS
-          ./scripts/config --disable CONFIG_PAGE_REPORTING
-          ./scripts/config --enable CONFIG_BALLOON_COMPACTION
-          ./scripts/config --enable CONFIG_VIRTIO
-          ./scripts/config --enable CONFIG_VIRTIO_PCI
-          ./scripts/config --module CONFIG_VIRTIO_BALLOON
-          make olddefconfig
-          make prepare
-          make modules_prepare
+          set -euxo pipefail
+          TC="${{ runner.temp }}/toolchain.txz"
+          TCDIR="${{ runner.temp }}/syno-toolchain"
+          curl -fL --retry 3 --connect-timeout 20 \
+            -o "$TC" \
+            "https://cndl.synology.cn/download/ToolChain/toolchain/7.2-63134/AMD%20x86%20Linux%20Linux%205.10.55%20%28epyc7002%29/epyc7002-gcc1220_glibc236_x86_64-GPL.txz"
+          mkdir -p "$TCDIR"
+          tar -xJf "$TC" -C "$TCDIR" --strip-components=1
+          GCC_BIN="$(find "$TCDIR" -name 'x86_64-pc-linux-gnu-gcc' -type f | head -1)"
+          test -n "$GCC_BIN"
+          echo "CROSS_COMPILE=$(dirname "$GCC_BIN")/x86_64-pc-linux-gnu-" >> "$GITHUB_ENV"
+
+      - name: Align kernel configuration
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          SYNOCFG="$(find "$KDIR" -path '*/synology/synoconfigs/epyc7002' -type f | head -1)"
+          test -n "$SYNOCFG"
+          cp "$SYNOCFG" .config
+
+          scripts/config --set-str LOCALVERSION "+"
+          scripts/config --disable LOCALVERSION_AUTO
+          scripts/config --enable SMP
+          scripts/config --enable MODULES
+          scripts/config --enable MODULE_UNLOAD
+          scripts/config --disable MODVERSIONS
+          scripts/config --enable VIRTIO
+          scripts/config --enable VIRTIO_PCI
+          scripts/config --module VIRTIO_BALLOON
+
+          grep -E '^CONFIG_(LOCALVERSION|SMP|MODULES|MODULE_UNLOAD|MODVERSIONS|VIRTIO|VIRTIO_PCI|VIRTIO_BALLOON)' .config
+
+      - name: Patch virtio_balloon.c (report si_mem_available() for MEMFREE and AVAIL)
+        run: |
+          set -euxo pipefail
+          cat > "${{ runner.temp }}/patch-virtio-balloon.py" <<'PATCH_EOF'
+#!/usr/bin/env python3
+"""Make VIRTIO_BALLOON_S_MEMFREE and VIRTIO_BALLOON_S_AVAIL both report
+pages_to_bytes(si_mem_available()), so reclaimable caches are counted as
+available memory (PVE / Synology Resource Monitor 8% consistency)."""
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1]) / "drivers/virtio/virtio_balloon.c"
+src = path.read_text(encoding="utf-8")
+
+# 1. Ensure #include <linux/mm.h> (declares si_mem_available())
+if "#include <linux/mm.h>" not in src:
+    anchor = "#include <linux/wait.h>\n"
+    assert anchor in src, "cannot find include anchor"
+    src = src.replace(anchor, anchor + "#include <linux/mm.h>\n", 1)
+
+# 2. Patch only update_balloon_stats()
+start = src.index("static unsigned int update_balloon_stats(struct virtio_balloon *vb)")
+end = src.index("\n}\n", start) + 3
+fn = src[start:end]
+
+# Remove any legacy has_avail gating so AVAIL is reported unconditionally
+fn = fn.replace("\tbool has_avail;\n", "")
+fn = fn.replace("\thas_avail = false;\n", "")
+fn = fn.replace("\thas_avail = true;\n", "")
+fn = fn.replace("\tif (has_avail) {\n", "\t{\n")
+fn = fn.replace("\tif (has_avail)\n", "")
+
+# Drop the now-unused 'available' variable to avoid unused-but-set warnings
+fn = fn.replace("\tlong available;\n", "")
+fn = fn.replace("\tavailable = si_mem_available();\n", "")
+
+value = "pages_to_bytes(si_mem_available())"
+pattern = r"(" + r"VIRTIO_BALLOON_S_MEMFREE" + r",\s*)pages_to_bytes\((?:[^()]|\([^()]*\))*\)"
+fn, n_free = re.subn(pattern, r"\1" + value, fn)
+pattern = r"(VIRTIO_BALLOON_S_AVAIL,\s*)pages_to_bytes\((?:[^()]|\([^()]*\))*\)"
+fn, n_avail = re.subn(pattern, r"\1" + value, fn)
+assert n_free == 1 and n_avail == 1, (n_free, n_avail)
+
+src = src[:start] + fn + src[end:]
+path.write_text(src, encoding="utf-8")
+print("PATCH OK: MEMFREE and AVAIL -> pages_to_bytes(si_mem_available())")
+PATCH_EOF
+          python3 "${{ runner.temp }}/patch-virtio-balloon.py" "$KDIR"
+          grep -n '#include <linux/mm.h>' "$KDIR/drivers/virtio/virtio_balloon.c"
+          grep -n -A2 'VIRTIO_BALLOON_S_MEMFREE\|VIRTIO_BALLOON_S_AVAIL' "$KDIR/drivers/virtio/virtio_balloon.c"
+
+      - name: Compile virtio_balloon.ko
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          export ARCH=x86_64
+          make olddefconfig && make prepare && make modules_prepare
           make M=drivers/virtio virtio_balloon.ko
+          test -f drivers/virtio/virtio_balloon.ko
 
-      - name: Verify vermagic and symbols
-        working-directory: linux-src
+      - name: Verify vermagic and package artifact
         run: |
-          modinfo drivers/virtio/virtio_balloon.ko
-          nm -u drivers/virtio/virtio_balloon.ko
+          set -euxo pipefail
+          cd "$KDIR"
+          ACTUAL="$(modinfo -F vermagic drivers/virtio/virtio_balloon.ko)"
+          echo "vermagic=[$ACTUAL]"
+          echo "expected=[$EXPECTED_VERMAGIC]"
+          test "$ACTUAL" = "$EXPECTED_VERMAGIC"
+          modinfo drivers/virtio/virtio_balloon.ko | tee "${{ runner.temp }}/modinfo.txt"
+          file drivers/virtio/virtio_balloon.ko
+          mkdir -p "${{ runner.temp }}/out"
+          cp drivers/virtio/virtio_balloon.ko "${{ runner.temp }}/out/virtio_balloon.ko"
+          cp "${{ runner.temp }}/modinfo.txt" "${{ runner.temp }}/out/modinfo.txt"
 
-      - name: Upload virtio_balloon.ko artifact
+      - name: Upload virtio_balloon.ko
         uses: actions/upload-artifact@v4
         with:
-          name: virtio_balloon-sa6400-avail
-          path: linux-src/drivers/virtio/virtio_balloon.ko
+          name: virtio_balloon-5.10.55plus-epyc7002
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
